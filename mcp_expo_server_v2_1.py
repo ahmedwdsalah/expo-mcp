@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
+import json
 import hashlib
 import math
-import json
+import os
+import pickle
 import re
 import sys
+import time
+from array import array
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent
 SEARCH_DIRS = [ROOT / "docs", ROOT / "packages"]
@@ -51,23 +55,37 @@ DEFAULT_READ_CHUNK = 50_000
 MAX_INDEXED_FILE_BYTES = 2_000_000
 MAX_QUERY_LENGTH = 512
 MAX_QUERY_TOKENS = 12
+REFRESH_TTL_SECONDS = 1.0
+TOKEN_RE = re.compile(r"[a-z0-9_./-]+")
+CACHE_VERSION = 1
+CACHE_DIR = Path.home() / "Library" / "Caches" / "expo-mcp"
+CACHE_FILE = CACHE_DIR / f"index-{hashlib.sha1(str(ROOT).encode()).hexdigest()[:12]}-v{CACHE_VERSION}.pickle"
 
 
 @dataclass
 class IndexedDoc:
     path: Path
     rel: str
+    rel_lower: str
     uri: str
     mime_type: str
-    text: str
     text_lower: str
     size_bytes: int
     mtime_ns: int
-    digest: str
+    doc_id: int = -1
 
 
-_DOC_PATHS_CACHE: Optional[List[Path]] = None
+_FILES_CACHE: Optional[List[Tuple[Path, str]]] = None
 _DOCS_INDEX: Dict[str, IndexedDoc] = {}
+_LAST_REFRESH = 0.0
+_RESOLVED_SEARCH_DIRS: Optional[List[Path]] = None
+_RESOLVED_ROOT_FILES: Optional[Set[Path]] = None
+_VOCAB: Dict[str, int] = {}
+_OFFSETS: array = array("i")
+_POSTINGS: array = array("i")
+_POSTING_SETS: Dict[int, Set[int]] = {}
+_TOKEN_INDEX_READY = False
+_CACHE_LOAD_TRIED = False
 
 
 def _json_dumps(value: Any) -> str:
@@ -89,20 +107,32 @@ def _ok_response(req_id: Any, result: Any) -> Dict[str, Any]:
 
 def _is_relative_to(path: Path, base: Path) -> bool:
     try:
-        path.resolve().relative_to(base.resolve())
+        path.relative_to(base)
         return True
     except ValueError:
         return False
 
 
+def _resolved_search_bases() -> List[Path]:
+    global _RESOLVED_SEARCH_DIRS
+    if _RESOLVED_SEARCH_DIRS is None:
+        _RESOLVED_SEARCH_DIRS = [d.resolve() for d in SEARCH_DIRS if d.exists()]
+    return _RESOLVED_SEARCH_DIRS
+
+
+def _resolved_root_files() -> Set[Path]:
+    global _RESOLVED_ROOT_FILES
+    if _RESOLVED_ROOT_FILES is None:
+        _RESOLVED_ROOT_FILES = {p.resolve() for p in ROOT_INCLUDE_FILES if p.exists()}
+    return _RESOLVED_ROOT_FILES
+
+
 def _is_in_search_scope(path: Path) -> bool:
     resolved = path.resolve()
-    root_files = {p.resolve() for p in ROOT_INCLUDE_FILES if p.exists()}
-    if resolved in root_files:
+    if resolved in _resolved_root_files():
         return True
-
-    for base in SEARCH_DIRS:
-        if base.exists() and _is_relative_to(resolved, base):
+    for base in _resolved_search_bases():
+        if _is_relative_to(resolved, base):
             return True
     return False
 
@@ -116,19 +146,11 @@ def _is_text_file(path: Path) -> bool:
     return False
 
 
-def _should_skip_path(path: Path) -> bool:
-    for part in path.parts:
-        if part in IGNORED_DIR_NAMES:
-            return True
-    return False
-
-
 def _is_generated_docs_data(rel: str) -> bool:
     return rel.startswith("docs/public/static/data/") and rel.endswith(".json")
 
 
-def _to_doc_uri(path: Path) -> str:
-    rel = path.relative_to(ROOT).as_posix()
+def _to_doc_uri(rel: str) -> str:
     return f"docs://{rel}"
 
 
@@ -151,46 +173,42 @@ def _mime_for(path: Path) -> str:
     return "application/octet-stream"
 
 
-def _all_knowledge_files() -> List[Path]:
-    global _DOC_PATHS_CACHE
-    if _DOC_PATHS_CACHE is not None:
-        return _DOC_PATHS_CACHE
+def _all_knowledge_files() -> List[Tuple[Path, str]]:
+    global _FILES_CACHE
+    if _FILES_CACHE is not None:
+        return _FILES_CACHE
 
-    files: List[Path] = []
+    discovered: List[Tuple[Path, str]] = []
 
     for path in sorted(ROOT_INCLUDE_FILES):
         if path.exists() and path.is_file() and _is_text_file(path):
-            files.append(path)
+            discovered.append((path, path.relative_to(ROOT).as_posix()))
 
     for base in SEARCH_DIRS:
         if not base.exists():
             continue
-
-        for path in base.rglob("*"):
-            if not path.is_file() or not _is_text_file(path):
-                continue
-            if _should_skip_path(path):
-                continue
-            files.append(path)
+        # os.walk + dir pruning: never descends into node_modules/build/ios/... trees.
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIR_NAMES]
+            for name in filenames:
+                path = Path(dirpath) / name
+                if not _is_text_file(path):
+                    continue
+                discovered.append((path, path.relative_to(ROOT).as_posix()))
 
     dedup: Dict[str, Path] = {}
-    for f in files:
-        rel = f.relative_to(ROOT).as_posix()
-        dedup[rel] = f
+    for path, rel in discovered:
+        dedup[rel] = path
 
-    _DOC_PATHS_CACHE = [dedup[k] for k in sorted(dedup.keys())]
-    return _DOC_PATHS_CACHE
+    _FILES_CACHE = [(dedup[rel], rel) for rel in sorted(dedup.keys())]
+    return _FILES_CACHE
 
 
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def _compute_digest(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _index_doc(path: Path) -> Optional[IndexedDoc]:
+def _index_doc(path: Path, rel: str) -> Optional[IndexedDoc]:
     try:
         stat = path.stat()
     except OSError:
@@ -199,38 +217,186 @@ def _index_doc(path: Path) -> Optional[IndexedDoc]:
     size_bytes = int(stat.st_size)
     if size_bytes > MAX_INDEXED_FILE_BYTES:
         return None
+    mtime_ns = int(stat.st_mtime_ns)
 
-    rel = path.relative_to(ROOT).as_posix()
     cached = _DOCS_INDEX.get(rel)
-    if cached and cached.mtime_ns == int(stat.st_mtime_ns) and cached.size_bytes == size_bytes:
+    if cached and cached.mtime_ns == mtime_ns and cached.size_bytes == size_bytes:
         return cached
 
     text = _read_text(path)
     doc = IndexedDoc(
         path=path,
         rel=rel,
-        uri=_to_doc_uri(path),
+        rel_lower=rel.lower(),
+        uri=_to_doc_uri(rel),
         mime_type=_mime_for(path),
-        text=text,
         text_lower=text.lower(),
         size_bytes=size_bytes,
-        mtime_ns=int(stat.st_mtime_ns),
-        digest=_compute_digest(text),
+        mtime_ns=mtime_ns,
     )
     _DOCS_INDEX[rel] = doc
     return doc
 
 
-def _refresh_index() -> None:
-    valid_rels = set()
-    for path in _all_knowledge_files():
-        rel = path.relative_to(ROOT).as_posix()
-        valid_rels.add(rel)
-        _index_doc(path)
+def _build_token_index() -> None:
+    global _VOCAB, _OFFSETS, _POSTINGS, _TOKEN_INDEX_READY
+    vocab: Dict[str, int] = {}
+    per_doc: List[array] = []
 
-    stale = [rel for rel in _DOCS_INDEX.keys() if rel not in valid_rels]
-    for rel in stale:
-        _DOCS_INDEX.pop(rel, None)
+    for rel in sorted(_DOCS_INDEX):
+        doc = _DOCS_INDEX[rel]
+        doc.doc_id = len(per_doc)
+        ids = array("i")
+        for token in set(TOKEN_RE.findall(doc.text_lower)):
+            tid = vocab.get(token)
+            if tid is None:
+                tid = len(vocab)
+                vocab[token] = tid
+            ids.append(tid)
+        per_doc.append(ids)
+
+    counts = array("i", bytes(4 * len(vocab)))
+    for ids in per_doc:
+        for tid in ids:
+            counts[tid] += 1
+
+    offsets = array("i", [0])
+    total = 0
+    for count in counts:
+        total += count
+        offsets.append(total)
+
+    postings = array("i", bytes(4 * total))
+    cursor = array("i", offsets[:-1])
+    for doc_id, ids in enumerate(per_doc):
+        for tid in ids:
+            postings[cursor[tid]] = doc_id
+            cursor[tid] += 1
+
+    _VOCAB = vocab
+    _OFFSETS = offsets
+    _POSTINGS = postings
+    _POSTING_SETS.clear()
+    _TOKEN_INDEX_READY = True
+
+
+def _posting_set(token: str) -> Optional[Set[int]]:
+    tid = _VOCAB.get(token)
+    if tid is None:
+        return None
+    cached = _POSTING_SETS.get(tid)
+    if cached is None:
+        if len(_POSTING_SETS) > 4096:
+            _POSTING_SETS.clear()
+        cached = set(_POSTINGS[_OFFSETS[tid] : _OFFSETS[tid + 1]])
+        _POSTING_SETS[tid] = cached
+    return cached
+
+
+def _save_cache() -> None:
+    state = {
+        "version": CACHE_VERSION,
+        "root": str(ROOT),
+        "docs": [
+            (doc.rel, doc.mtime_ns, doc.size_bytes, doc.mime_type, doc.text_lower)
+            for doc in sorted(_DOCS_INDEX.values(), key=lambda d: d.rel)
+        ],
+        "vocab": _VOCAB,
+        "offsets": _OFFSETS,
+        "postings": _POSTINGS,
+    }
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE_FILE.with_suffix(".tmp")
+        with tmp.open("wb") as fh:
+            pickle.dump(state, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, CACHE_FILE)
+    except OSError:
+        pass
+
+
+def _load_cache() -> bool:
+    global _VOCAB, _OFFSETS, _POSTINGS, _TOKEN_INDEX_READY
+    if not CACHE_FILE.exists():
+        return False
+    try:
+        with CACHE_FILE.open("rb") as fh:
+            state = pickle.load(fh)
+    except Exception:
+        return False
+
+    if not isinstance(state, dict) or state.get("version") != CACHE_VERSION or state.get("root") != str(ROOT):
+        return False
+
+    current = {rel: path for path, rel in _all_knowledge_files()}
+    rows = state.get("docs") or []
+    if len(rows) != len(current) or {row[0] for row in rows} != set(current):
+        return False
+
+    for rel, mtime_ns, size_bytes, _mime, _text in rows:
+        try:
+            stat = current[rel].stat()
+        except OSError:
+            return False
+        if int(stat.st_mtime_ns) != mtime_ns or int(stat.st_size) != size_bytes:
+            return False
+
+    for doc_id, (rel, mtime_ns, size_bytes, mime, text_lower) in enumerate(sorted(rows, key=lambda r: r[0])):
+        _DOCS_INDEX[rel] = IndexedDoc(
+            path=current[rel],
+            rel=rel,
+            rel_lower=rel.lower(),
+            uri=_to_doc_uri(rel),
+            mime_type=mime,
+            text_lower=text_lower,
+            size_bytes=size_bytes,
+            mtime_ns=mtime_ns,
+            doc_id=doc_id,
+        )
+
+    _VOCAB = state["vocab"]
+    _OFFSETS = state["offsets"]
+    _POSTINGS = state["postings"]
+    _TOKEN_INDEX_READY = True
+    return True
+
+
+def _refresh_index(force: bool = False) -> None:
+    global _LAST_REFRESH, _CACHE_LOAD_TRIED
+    now = time.monotonic()
+    if not force and _DOCS_INDEX and (now - _LAST_REFRESH) < REFRESH_TTL_SECONDS:
+        return
+
+    if not _CACHE_LOAD_TRIED:
+        _CACHE_LOAD_TRIED = True
+        if _load_cache():
+            _LAST_REFRESH = now
+            return
+
+    changed = False
+    valid_rels = set()
+    for path, rel in _all_knowledge_files():
+        valid_rels.add(rel)
+        before = _DOCS_INDEX.get(rel)
+        doc = _index_doc(path, rel)
+        if doc is None:
+            if before is not None:
+                _DOCS_INDEX.pop(rel, None)
+                changed = True
+        elif doc is not before:
+            changed = True
+
+    if len(_DOCS_INDEX) != len(valid_rels):
+        stale = [rel for rel in _DOCS_INDEX.keys() if rel not in valid_rels]
+        for rel in stale:
+            _DOCS_INDEX.pop(rel, None)
+        changed = True
+
+    if changed or not _TOKEN_INDEX_READY:
+        _build_token_index()
+        _save_cache()
+
+    _LAST_REFRESH = now
 
 
 def _safe_snippet(text: str, idx: int, qlen: int, radius: int = 120) -> str:
@@ -320,14 +486,20 @@ def _near_bonus(positions: Dict[str, List[int]]) -> float:
     return 0.0
 
 
-def _score_match(rel: str, text: str, text_lower: str, query: str, query_lower: str) -> Tuple[float, int, int]:
-    rel_lower = rel.lower()
+def _score_match(
+    doc: IndexedDoc,
+    query: str,
+    query_lower: str,
+    query_tokens: List[str],
+    content_index: int,
+    present_tokens: Set[str],
+) -> float:
+    rel_lower = doc.rel_lower
+    text_lower = doc.text_lower
     score = 0.0
 
     path_index = rel_lower.find(query_lower)
-    content_index = text_lower.find(query_lower)
-    phrase_count = text_lower.count(query_lower)
-    query_tokens = _tokenize(query)[:MAX_QUERY_TOKENS]
+    phrase_count = text_lower.count(query_lower) if content_index >= 0 else 0
 
     if path_index != -1:
         score += 120.0
@@ -344,11 +516,13 @@ def _score_match(rel: str, text: str, text_lower: str, query: str, query_lower: 
         path_hits = 0
         content_hits = 0
         tf_weight = 0.0
-        token_positions = _first_positions(text_lower, query_tokens)
+        # Only tokens already known to appear are probed; absent tokens would just
+        # burn a full scan each and can never contribute.
+        token_positions = _first_positions(text_lower, [t for t in query_tokens if t in present_tokens])
 
         for token in query_tokens:
             in_path = token in rel_lower
-            token_count = text_lower.count(token)
+            token_count = text_lower.count(token) if token in present_tokens else 0
             in_content = token_count > 0
 
             if in_path:
@@ -371,16 +545,15 @@ def _score_match(rel: str, text: str, text_lower: str, query: str, query_lower: 
         title_hits = sum(1 for token in query_tokens if token in title)
         score += title_hits * 7.0
 
-    return score, path_index, content_index
+    return score
 
 
 def _list_resources() -> List[Dict[str, Any]]:
     resources: List[Dict[str, Any]] = []
-    for path in _all_knowledge_files():
-        rel = path.relative_to(ROOT).as_posix()
+    for path, rel in _all_knowledge_files():
         resources.append(
             {
-                "uri": _to_doc_uri(path),
+                "uri": _to_doc_uri(rel),
                 "name": rel,
                 "description": f"Expo knowledge file: {rel}",
                 "mimeType": _mime_for(path),
@@ -496,11 +669,10 @@ def _tool_list_docs(arguments: Dict[str, Any]) -> Dict[str, Any]:
     offset, limit = _normalize_paging(arguments)
 
     items: List[Dict[str, Any]] = []
-    for path in _all_knowledge_files():
-        rel = path.relative_to(ROOT).as_posix()
+    for _path, rel in _all_knowledge_files():
         if pattern and not fnmatch(rel, pattern):
             continue
-        items.append({"path": rel, "uri": _to_doc_uri(path)})
+        items.append({"path": rel, "uri": _to_doc_uri(rel)})
 
     total = len(items)
     page = items[offset : offset + limit]
@@ -531,19 +703,29 @@ def _tool_search_docs(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     query_lower = query.lower()
     query_tokens = _tokenize(query)[:MAX_QUERY_TOKENS]
+    query_postings = [(token, _posting_set(token)) for token in query_tokens]
     min_token_hits = 1 if recall_mode == "high_recall" or len(query_tokens) <= 2 else 2
-    results = []
+    results: List[Dict[str, Any]] = []
 
     _refresh_index()
 
     for rel, doc in _DOCS_INDEX.items():
-        rel_lower = rel.lower()
+        rel_lower = doc.rel_lower
+        text_lower = doc.text_lower
         generated_data_file = _is_generated_docs_data(rel)
         phrase_path_hit = query_lower in rel_lower
-        phrase_content_hit = query_lower in doc.text_lower
+        content_index = text_lower.find(query_lower)
+        phrase_content_hit = content_index >= 0
 
         token_path_hits = sum(1 for token in query_tokens if token in rel_lower)
-        token_content_hits = sum(1 for token in query_tokens if token in doc.text_lower)
+        present_tokens: Set[str] = set()
+        doc_id = doc.doc_id
+        for token, posting in query_postings:
+            if (posting is not None and doc_id in posting) or token in text_lower:
+                # Postings give exact-token hits; the substring check keeps
+                # partial matches ("font" inside "useFonts") behaving as before.
+                present_tokens.add(token)
+        token_content_hits = len(present_tokens)
         token_hit_total = token_path_hits + token_content_hits
 
         if not phrase_path_hit and not phrase_content_hit and token_hit_total < min_token_hits:
@@ -562,22 +744,10 @@ def _tool_search_docs(arguments: Dict[str, Any]) -> Dict[str, Any]:
         if search_mode == "both" and not (path_hit or content_hit):
             continue
 
-        score, path_idx, content_idx = _score_match(rel, doc.text, doc.text_lower, query, query_lower)
+        score = _score_match(doc, query, query_lower, query_tokens, content_index, present_tokens)
         if ranking_profile == "balanced":
             # Reduce path-heavy bias for broader code searches.
             score *= 0.92 if path_hit and not content_hit else 1.0
-        if content_hit:
-            snippet_idx = content_idx
-            snippet_len = len(query)
-            if snippet_idx < 0 and query_tokens:
-                token_positions = [doc.text_lower.find(token) for token in query_tokens]
-                token_positions = [p for p in token_positions if p >= 0]
-                if token_positions:
-                    snippet_idx = min(token_positions)
-                    snippet_len = len(query_tokens[0])
-            snippet = _safe_snippet(doc.text, snippet_idx, snippet_len)
-        else:
-            snippet = ""
 
         results.append(
             {
@@ -588,10 +758,11 @@ def _tool_search_docs(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 "pathTokenHits": token_path_hits,
                 "contentTokenHits": token_content_hits,
                 "generatedData": generated_data_file,
-                "snippet": snippet,
+                "snippet": "",
                 "score": score,
-                "_pathIdx": path_idx,
-                "_contentIdx": content_idx,
+                "_pathIdx": rel_lower.find(query_lower),
+                "_contentIdx": content_index,
+                "_doc": doc,
             }
         )
 
@@ -606,8 +777,23 @@ def _tool_search_docs(arguments: Dict[str, Any]) -> Dict[str, Any]:
     total = len(results)
     page = results[offset : offset + limit]
     for item in page:
+        doc: IndexedDoc = item["_doc"]
+        # Snippets are only needed for the returned page: read those files once.
+        if item["contentMatch"]:
+            text = _read_text(doc.path)
+            text_lower = doc.text_lower
+            snippet_idx = item["_contentIdx"]
+            snippet_len = len(query)
+            if snippet_idx < 0 and query_tokens:
+                token_positions = [text_lower.find(token) for token in query_tokens]
+                token_positions = [p for p in token_positions if p >= 0]
+                if token_positions:
+                    snippet_idx = min(token_positions)
+                    snippet_len = len(query_tokens[0])
+            item["snippet"] = _safe_snippet(text, snippet_idx, snippet_len)
         item.pop("_pathIdx", None)
         item.pop("_contentIdx", None)
+        item.pop("_doc", None)
 
     payload = {
         "query": query,
@@ -657,7 +843,7 @@ def _tool_read_doc(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     payload = {
         "path": candidate.relative_to(ROOT).as_posix(),
-        "uri": _to_doc_uri(candidate),
+        "uri": _to_doc_uri(candidate.relative_to(ROOT).as_posix()),
         "totalChars": total_chars,
         "offset": offset,
         "length": length,
